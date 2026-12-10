@@ -1,0 +1,199 @@
+name: Cliente propio Windows 32 bits
+on:
+  workflow_dispatch:
+    inputs:
+      servidor:
+        description: Dominio o IP publica del servidor (sin http://)
+        required: true
+        type: string
+      key:
+        description: Key publica (contenido de id_ed25519.pub)
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  LLVM_VERSION: 15.0.6
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VERSION: 1.5.5
+jobs:
+  windows:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - name: Aplicar servidor y key
+      shell: python
+      env:
+        SERVIDOR: ${{ inputs.servidor }}
+        KEY: ${{ inputs.key }}
+      run: |
+        import base64, os, pathlib, re
+        host = os.environ["SERVIDOR"].strip()
+        key = os.environ["KEY"].strip()
+        if not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]+)?", host):
+            raise SystemExit("::error::Servidor no valido: escribe solo el dominio o la IP, sin http://")
+        try:
+            size = len(base64.b64decode(key, validate=True))
+        except ValueError:
+            size = 0
+        if size != 32:
+            raise SystemExit("::error::Key no valida: pega el contenido exacto de id_ed25519.pub")
+        def cambia(ruta, patron, nuevo):
+            f = pathlib.Path(ruta)
+            t, n = re.subn(patron, lambda m: nuevo, f.read_bytes().decode("utf-8"))
+            if n != 1:
+                raise SystemExit(f"::error::No encuentro que cambiar en {ruta}; RustDesk ha cambiado su codigo")
+            f.write_bytes(t.encode("utf-8"))
+        cfg = "libs/hbb_common/src/config.rs"
+        cambia(cfg, r'static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new\(""\.to_owned\(\)\);',
+               f'static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("{host}".to_owned());')
+        cambia(cfg, r'pub const RENDEZVOUS_SERVERS: &\[&str\] = &\["[^"]*"\];',
+               f'pub const RENDEZVOUS_SERVERS: &[&str] = &["{host}"];')
+        cambia(cfg, r'pub const RS_PUB_KEY: &str = "[^"]*";', f'pub const RS_PUB_KEY: &str = "{key}";')
+        # Sin aviso de actualizacion: el instalador oficial quitaria el servidor propio
+        cambia("src/common.rs", r'pub fn check_software_update\(\) \{\s+if is_custom_client\(\) \{',
+               'pub fn check_software_update() {\n    if true || is_custom_client() {')
+        print("Servidor y key aplicados")
+    - name: Install LLVM and Clang
+      uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - name: Install Rust toolchain
+      shell: bash
+      run: |
+        # Sciter's abi_thiscall feature requires nightly Rust.
+        # Use an i686 host toolchain so build scripts can load the 32-bit LLVM installed above.
+        # Since rustup 1.29.1, i686 toolchains on x64 Windows require --force-non-host
+        # for both installation and default selection, even though WOW64 can run them.
+        # See https://github.com/rust-lang/rustup/pull/4935.
+        # Alternatively, an x64 compiler could use cargo build --target i686-pc-windows-msvc.
+        # This requires 64-bit LLVM for host build scripts and updated packaging paths,
+        # and has not been manually verified for RustDesk.
+        rustup toolchain install nightly-2023-10-13-i686-pc-windows-msvc \
+          --target i686-pc-windows-msvc --component rustfmt \
+          --profile minimal --no-self-update --force-non-host
+        rustup default nightly-2023-10-13-i686-pc-windows-msvc --force-non-host
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: C:\vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: true
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: clear
+        VCPKG_DEFAULT_HOST_TRIPLET: x86-windows-static
+      run: |
+        if ! $VCPKG_ROOT/vcpkg \
+          install \
+          --triplet x86-windows-static \
+          --x-install-root="$VCPKG_ROOT/installed"; then
+          find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+            echo "$_1:"
+            echo "======"
+            cat "$_1"
+            echo "======"
+            echo ""
+          done
+          exit 1
+        fi
+        head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-x86-windows-static-rel-out.log" || true
+      shell: bash
+    - name: Build rustdesk
+      id: build
+      shell: bash
+      run: |
+        python3 res/inline-sciter.py
+        # Patch sciter x86
+        sed -i 's/branch = "dyn"/branch = "dyn_x86"/g' ./Cargo.toml
+        cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
+        cargo build --locked --features inline,vram,hwcodec --release --bins
+        mkdir -p ./Release
+        mv ./target/release/rustdesk.exe ./Release/rustdesk.exe
+        curl -LJ -o ./Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.win/x32/sciter.dll
+        echo "285f3e6a051a7c61845cd7e4d2120781b6bdf411239f70a85c65b38a52d38f28  ./Release/sciter.dll" | sha256sum -c -
+        echo "output_folder=./Release" >> $GITHUB_OUTPUT
+        curl -LJ -o ./usbmmidd_v2.zip https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+        echo "629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51  usbmmidd_v2.zip" | sha256sum -c -
+        unzip usbmmidd_v2.zip
+        # Do not remove x64 files, because the user may run the 32bit version on a 64bit system.
+        # Do not remove ./usbmmidd_v2/deviceinstaller64.exe, as x86 exe cannot install and uninstall drivers when running on x64,
+        # we need the x64 exe to install and uninstall the driver.
+        rm -rf ./usbmmidd_v2/deviceinstaller.exe ./usbmmidd_v2/usbmmidd.bat
+        mv ./usbmmidd_v2 ./Release || true
+    - name: find Runner.res
+      continue-on-error: true
+      shell: bash
+      run: |
+        runner_res=$(find . -name "Runner.res");
+        if [ "$runner_res" == "" ]; then
+          echo "Runner.res: not found";
+        else
+          echo "Runner.res: $runner_res";
+          cp $runner_res ./libs/portable/Runner.res;
+          echo "list ./libs/portable/Runner.res";
+          ls -l ./libs/portable/Runner.res;
+        fi
+    - name: Iniciar sesion en Azure
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+      with:
+        client-id: ${{ vars.AZURE_CLIENT_ID }}
+        tenant-id: ${{ vars.AZURE_TENANT_ID }}
+        allow-no-subscriptions: true
+    - name: Firmar archivos internos
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
+      with:
+        endpoint: ${{ vars.SIGN_ENDPOINT }}
+        signing-account-name: ${{ vars.SIGN_ACCOUNT }}
+        certificate-profile-name: ${{ vars.SIGN_PROFILE }}
+        files-folder: ${{ github.workspace }}\Release
+        files-folder-filter: exe,dll
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+    - name: Build self-extracted executable
+      shell: bash
+      run: |
+        sed -i '/dpiAware/d' res/manifest.xml
+        pushd ./libs/portable
+        pip3 install -r requirements.txt
+        python3 ./generate.py -f ../../Release/ -o . -e ../../Release/rustdesk.exe
+        popd
+        mkdir -p ./SignOutput
+        mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-x86-sciter.exe
+    - name: Firmar el instalador
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
+      with:
+        endpoint: ${{ vars.SIGN_ENDPOINT }}
+        signing-account-name: ${{ vars.SIGN_ACCOUNT }}
+        certificate-profile-name: ${{ vars.SIGN_PROFILE }}
+        files-folder: ${{ github.workspace }}\SignOutput
+        files-folder-filter: exe,dll
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+    - name: Comprobar la firma
+      if: vars.AZURE_CLIENT_ID != ''
+      shell: pwsh
+      run: |
+        foreach ($f in @('Release\rustdesk.exe') + (Get-ChildItem SignOutput\*.exe).FullName) {
+          $s = Get-AuthenticodeSignature $f
+          Write-Output "$f -> $($s.Status) $($s.SignerCertificate.Subject)"
+          if ($s.Status -ne 'Valid') { throw "Firma no valida: $f" }
+        }
+    - name: Subir el cliente
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-propio-windows-x86
+        path: SignOutput/*.exe
+        if-no-files-found: error
