@@ -44,6 +44,8 @@ jobs:
           arch: aarch64
           vcpkg-triplet: arm64-osx
           nombre: apple-silicon
+    env:
+      FIRMAR: ${{ secrets.APPLE_P12_BASE64 != '' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -189,18 +191,71 @@ jobs:
         fi
         ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
     - name: Firma local de la app
+      if: env.FIRMAR != 'true'
       run: |
         # Sin certificado de Apple: firma ad hoc, porque build.py copia archivos despues de firmar.
         # Sin hardened runtime, que con firma ad hoc impediria cargar los frameworks.
         APP=./flutter/build/macos/Build/Products/Release/RustDesk.app
         codesign --force --deep --sign - --entitlements ./flutter/macos/Runner/Release.entitlements "$APP"
         codesign --verify --deep --strict --verbose=2 "$APP"
+    - name: Importar certificado de Apple
+      if: env.FIRMAR == 'true'
+      shell: bash
+      env:
+        P12: ${{ secrets.APPLE_P12_BASE64 }}
+        P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+      run: |
+        set -euo pipefail
+        KC="$RUNNER_TEMP/firma.keychain-db"
+        KC_PASS="$(uuidgen)"
+        printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+        security create-keychain -p "$KC_PASS" "$KC"
+        security set-keychain-settings -lut 21600 "$KC"
+        security unlock-keychain -p "$KC_PASS" "$KC"
+        security import "$RUNNER_TEMP/cert.p12" -k "$KC" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign
+        rm -f "$RUNNER_TEMP/cert.p12"
+        curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/g2.cer"
+        security import "$RUNNER_TEMP/g2.cer" -k "$KC" || true
+        security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" > /dev/null
+        security list-keychains -d user -s "$KC" login.keychain-db
+        ID="$(security find-identity -v -p codesigning "$KC" | awk '/Developer ID Application/ && !x {x=1; print $2}')"
+        if [ -z "$ID" ]; then
+          echo "::error::El .p12 no contiene un certificado Developer ID Application valido con su clave privada"
+          exit 1
+        fi
+        echo "IDENTIDAD=$ID" >> "$GITHUB_ENV"
+    - name: Firmar la app
+      if: env.FIRMAR == 'true'
+      shell: bash
+      run: bash ./.github/scripts/sign-macos-app.sh ./flutter/build/macos/Build/Products/Release/RustDesk.app "$IDENTIDAD" ./flutter/macos/Runner/Release.entitlements
     - name: create unsigned dmg
       run: |
         CREATE_DMG="$(command -v create-dmg)"
         CREATE_DMG="$(readlink -f "$CREATE_DMG")"
         sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
         create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+    - name: Firmar y notarizar el dmg
+      if: env.FIRMAR == 'true'
+      shell: bash
+      env:
+        P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+      run: |
+        set -euo pipefail
+        DMG="rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg"
+        printf '%s\n' "$P8" > "$RUNNER_TEMP/notary.p8"
+        AUTH=(--key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER")
+        codesign --force --timestamp --sign "$IDENTIDAD" "$DMG"
+        RES="$(xcrun notarytool submit "$DMG" "${AUTH[@]}" --wait --output-format json)" || true
+        echo "$RES"
+        if [ "$(jq -r .status <<<"$RES")" != "Accepted" ]; then
+          xcrun notarytool log "$(jq -r .id <<<"$RES")" "${AUTH[@]}" || true
+          echo "::error::Apple no ha aceptado la notarizacion; el motivo esta arriba"
+          exit 1
+        fi
+        xcrun stapler staple "$DMG"
+        spctl -a -t open --context context:primary-signature -v "$DMG"
     - name: Subir el cliente
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:

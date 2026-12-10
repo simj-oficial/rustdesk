@@ -36,6 +36,9 @@ jobs:
     - bridge
     - topmost
     runs-on: windows-2022
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - name: Checkout source code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -205,6 +208,26 @@ jobs:
       with:
         name: topmostwindow-artifacts-x64
         path: ./rustdesk
+    - name: Iniciar sesion en Azure
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      with:
+        client-id: ${{ vars.AZURE_CLIENT_ID }}
+        tenant-id: ${{ vars.AZURE_TENANT_ID }}
+        allow-no-subscriptions: true
+    # Solo la carpeta raiz: los drivers ya llevan su propia firma
+    - name: Firmar archivos internos
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+      with:
+        endpoint: ${{ vars.SIGN_ENDPOINT }}
+        signing-account-name: ${{ vars.SIGN_ACCOUNT }}
+        certificate-profile-name: ${{ vars.SIGN_PROFILE }}
+        files-folder: ${{ github.workspace }}\rustdesk
+        files-folder-filter: exe,dll
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
     - name: Build self-extracted executable
       shell: bash
       run: |
@@ -215,6 +238,27 @@ jobs:
         popd
         mkdir -p ./SignOutput
         mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-x86_64.exe
+    - name: Firmar el instalador
+      if: vars.AZURE_CLIENT_ID != ''
+      uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+      with:
+        endpoint: ${{ vars.SIGN_ENDPOINT }}
+        signing-account-name: ${{ vars.SIGN_ACCOUNT }}
+        certificate-profile-name: ${{ vars.SIGN_PROFILE }}
+        files-folder: ${{ github.workspace }}\SignOutput
+        files-folder-filter: exe,dll
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+    - name: Comprobar la firma
+      if: vars.AZURE_CLIENT_ID != ''
+      shell: pwsh
+      run: |
+        foreach ($f in @('rustdesk\rustdesk.exe') + (Get-ChildItem SignOutput\*.exe).FullName) {
+          $s = Get-AuthenticodeSignature $f
+          Write-Output "$f -> $($s.Status) $($s.SignerCertificate.Subject)"
+          if ($s.Status -ne 'Valid') { throw "Firma no valida: $f" }
+        }
     - name: Subir el cliente
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
